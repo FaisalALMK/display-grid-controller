@@ -232,10 +232,24 @@ def _get_primary_monitor_rect() -> tuple[int, int, int, int] | None:
     return primary_rect[0] if primary_rect else None
 
 
-def get_displays() -> dict[str, Any]:
-    """Return virtual desktop bounds and connected displays info."""
+_DISPLAYS_CACHE: dict[str, Any] | None = None
+_DISPLAYS_CACHE_TIME: float = 0.0
+_DISPLAYS_CACHE_TTL: float = 3.0
+
+
+def get_displays(force_refresh: bool = False) -> dict[str, Any]:
+    """Return virtual desktop bounds and connected displays info (TTL-cached)."""
+    global _DISPLAYS_CACHE, _DISPLAYS_CACHE_TIME
+    now = time.monotonic()
+    if (
+        not force_refresh
+        and _DISPLAYS_CACHE is not None
+        and (now - _DISPLAYS_CACHE_TIME) < _DISPLAYS_CACHE_TTL
+    ):
+        return _DISPLAYS_CACHE
+
     primary_rect = _get_primary_monitor_rect()
-    with mss.mss() as sct:
+    with mss.MSS() as sct:
         monitors = sct.monitors
         virt = monitors[0]
         virtual = {
@@ -267,7 +281,10 @@ def get_displays() -> dict[str, Any]:
                     "is_primary": is_primary,
                 }
             )
-    return {"virtual": virtual, "displays": displays}
+    result = {"virtual": virtual, "displays": displays}
+    _DISPLAYS_CACHE = result
+    _DISPLAYS_CACHE_TIME = now
+    return result
 
 
 def format_displays_table(displays_info: dict[str, Any], cursor: tuple[int, int] | None = None) -> str:
@@ -443,7 +460,7 @@ class InputController:
             _send_inputs([_make_vk_input(vk, key_up=True)])
         else:
             _send_inputs([_make_vk_input(vk, key_up=False)])
-            time.sleep(0.006)
+            time.sleep(0.004)
             _send_inputs([_make_vk_input(vk, key_up=True)])
 
     def click(
@@ -452,7 +469,8 @@ class InputController:
         count: int = 1,
         long_press: bool = False,
         hold_ms: int = 600,
-        interval_ms: int = 80,
+        interval_ms: int = 30,
+        hold_tap_ms: int = 4,
     ) -> None:
         btn = button.lower()
         if btn not in _BUTTON_FLAGS:
@@ -466,12 +484,14 @@ class InputController:
             return
 
         total = max(1, int(count))
+        tap_s = max(0, hold_tap_ms) / 1000.0
         for i in range(total):
             _send_inputs([_make_mouse_input(down_flag)])
-            time.sleep(0.025)
+            if tap_s > 0:
+                time.sleep(tap_s)
             _send_inputs([_make_mouse_input(up_flag)])
-            if i < total - 1:
-                time.sleep(max(0, interval_ms) / 1000.0)
+            if i < total - 1 and interval_ms > 0:
+                time.sleep(interval_ms / 1000.0)
 
     def drag(
         self,
@@ -480,17 +500,17 @@ class InputController:
         x2: int,
         y2: int,
         button: str = "left",
-        duration_ms: int = 250,
+        duration_ms: int = 120,
     ) -> None:
         btn = button.lower()
         if btn not in _BUTTON_FLAGS:
             raise ValueError(f"Unknown mouse button: {button!r}")
         down_flag, up_flag = _BUTTON_FLAGS[btn]
 
-        steps = 15
+        steps = 12
         step_delay = max(1, duration_ms) / 1000.0 / steps
         self.move(x1, y1)
-        time.sleep(0.02)
+        time.sleep(0.008)
         _send_inputs([_make_mouse_input(down_flag)])
         try:
             for i in range(1, steps + 1):
@@ -505,7 +525,7 @@ class InputController:
     def scroll(self, delta: int) -> None:
         _send_inputs([_make_mouse_input(MOUSEEVENTF_WHEEL, mouse_data=int(delta) * WHEEL_DELTA)])
 
-    def press_combo(self, combo: str) -> None:
+    def press_combo(self, combo: str, hold_ms: int = 4) -> None:
         parts = [p.strip() for p in combo.split("+") if p.strip()]
         if not parts:
             raise ValueError("Empty key combo")
@@ -517,7 +537,8 @@ class InputController:
             vks.append(vk)
 
         _send_inputs([_make_vk_input(vk, key_up=False) for vk in vks])
-        time.sleep(0.025)
+        if hold_ms > 0:
+            time.sleep(hold_ms / 1000.0)
         _send_inputs([_make_vk_input(vk, key_up=True) for vk in reversed(vks)])
 
     def _type_unicode(self, text: str) -> None:

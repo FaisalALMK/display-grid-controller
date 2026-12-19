@@ -256,6 +256,9 @@ def capture_grid_image(
     if save_path is not None:
         out_path = Path(save_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        combined.save(out_path, format="PNG")
+        if out_path.suffix.lower() in (".jpg", ".jpeg"):
+            combined.save(out_path, format="JPEG", quality=80, subsampling=2)
+        else:
+            combined.save(out_path, format="PNG")
 
     return combined, out_path

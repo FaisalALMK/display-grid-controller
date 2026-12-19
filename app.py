@@ -4,24 +4,35 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 from pathlib import Path
 import queue
 import sys
 import threading
-import tkinter as tk
-from tkinter import ttk
 from typing import Any
+import urllib.request
 
-from PIL import Image, ImageTk
 
-from command_parser import HELP_TEXT, execute_line
-from grid_capture import DEFAULT_CAPTURE_PATH, capture_grid_image
-from input_controller import InputController, format_displays_table, get_displays
+def _try_daemon_exec(cmd: str, port: int = 8765) -> int | None:
+    """Fast-path: dispatch --exec to running local server before heavy imports (<10ms)."""
+    url = f"http://127.0.0.1:{port}/exec"
+    body = json.dumps({"cmd": cmd}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=0.5) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                for msg in data.get("logs", []):
+                    print(msg)
+                return 1 if data.get("had_error") else 0
+    except Exception:
+        return None
+    return None
 
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
 
-def _exclude_window_from_capture(root: tk.Tk) -> bool:
+def _exclude_window_from_capture(root: Any) -> bool:
     """Ask Windows to hide the preview window from screen captures (best effort)."""
     try:
         root.update_idletasks()
@@ -38,11 +49,24 @@ class GridPreviewApp:
     def __init__(
         self,
         displays_info: dict[str, Any],
-        initial_image: Image.Image,
+        initial_image: Any,
         save_path: Path,
         grid_step: int,
-        controller: InputController,
+        controller: Any,
     ) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+        from PIL import Image, ImageTk
+        from grid_capture import capture_grid_image
+        from input_controller import get_displays
+
+        self._tk = tk
+        self._ttk = ttk
+        self._Image = Image
+        self._ImageTk = ImageTk
+        self._capture_grid_image = capture_grid_image
+        self._get_displays = get_displays
+
         self.displays_info = displays_info
         self.current_image = initial_image
         self.save_path = save_path
@@ -52,7 +76,7 @@ class GridPreviewApp:
         self.stop_event = threading.Event()
 
         # Mapping state for hover coordinate readout
-        self._photo: ImageTk.PhotoImage | None = None
+        self._photo: Any | None = None
         self._disp_offset_x = 0
         self._disp_offset_y = 0
         self._disp_scale = 1.0
@@ -69,6 +93,8 @@ class GridPreviewApp:
         self._render_image()
 
     def _build_ui(self) -> None:
+        tk = self._tk
+        ttk = self._ttk
         toolbar = tk.Frame(self.root, bg="#161d29", padx=10, pady=6)
         toolbar.pack(side=tk.TOP, fill=tk.X)
 
@@ -152,14 +178,14 @@ class GridPreviewApp:
         vy = int(round(virt["top"] + iy))
         return (vx, vy)
 
-    def _on_mouse_move(self, event: tk.Event) -> None:
+    def _on_mouse_move(self, event: Any) -> None:
         coord = self._canvas_to_virtual(event.x, event.y)
         if coord is None:
             self.coord_var.set("Outside display area")
         else:
             self.coord_var.set(f"Hover: {coord[0]}:{coord[1]}")
 
-    def _on_canvas_click(self, event: tk.Event) -> None:
+    def _on_canvas_click(self, event: Any) -> None:
         coord = self._canvas_to_virtual(event.x, event.y)
         if coord is not None:
             coord_str = f"{coord[0]}:{coord[1]}"
@@ -182,8 +208,8 @@ class GridPreviewApp:
         new_w = max(1, int(round(img_w * scale)))
         new_h = max(1, int(round(img_h * scale)))
 
-        resized = self.current_image.resize((new_w, new_h), Image.Resampling.LANCZOS)
-        self._photo = ImageTk.PhotoImage(resized)
+        resized = self.current_image.resize((new_w, new_h), self._Image.Resampling.LANCZOS)
+        self._photo = self._ImageTk.PhotoImage(resized)
         self._disp_scale = scale
         self._disp_offset_x = (cw - new_w) // 2
         self._disp_offset_y = (ch - new_h) // 2
@@ -192,7 +218,7 @@ class GridPreviewApp:
         self.canvas.create_image(
             self._disp_offset_x,
             self._disp_offset_y,
-            anchor=tk.NW,
+            anchor=self._tk.NW,
             image=self._photo,
         )
 
@@ -200,8 +226,8 @@ class GridPreviewApp:
         if new_grid_step is not None:
             self.grid_step = max(25, min(1000, int(new_grid_step)))
             self.grid_var.set(str(self.grid_step))
-        self.displays_info = get_displays()
-        img, out = capture_grid_image(
+        self.displays_info = self._get_displays(force_refresh=True)
+        img, out = self._capture_grid_image(
             self.displays_info,
             grid_step=self.grid_step,
             save_path=self.save_path,
@@ -256,8 +282,10 @@ class GridPreviewApp:
 
 
 def _print_banner(displays_info: dict[str, Any], saved_path: Path | None, cursor: tuple[int, int]) -> None:
+    from input_controller import format_displays_table
+
     print("=" * 68)
-    print("Display Grid & Input Controller")
+    print("Display Grid & Input Controller v2")
     print("Safety: Executes ONLY explicit commands entered here or via --exec.")
     print("No background listeners or autonomous actions. Type 'exit' or Ctrl+C.")
     print("=" * 68)
@@ -269,12 +297,13 @@ def _print_banner(displays_info: dict[str, Any], saved_path: Path | None, cursor
 
 
 def _run_repl(
-    controller: InputController,
+    controller: Any,
     state: dict[str, Any],
     on_snap: Any,
     stop_event: threading.Event,
     on_exit: Any | None = None,
 ) -> None:
+    from command_parser import execute_line
     while not stop_event.is_set():
         try:
             line = input("grid> ")
@@ -297,21 +326,51 @@ def _run_repl(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Display Grid & Input Controller")
+    parser = argparse.ArgumentParser(description="Display Grid & Input Controller v2")
     parser.add_argument("--no-gui", action="store_true", help="Run CMD console without tkinter preview window")
-    parser.add_argument("--web", action="store_true", help="Start localhost live MJPEG web viewer")
-    parser.add_argument("--port", type=int, default=8765, help="Port for --web mode (default: 8765)")
+    parser.add_argument("--web", action="store_true", help="Start localhost DXGI 60 FPS live web viewer")
+    parser.add_argument("--port", type=int, default=8765, help="Port for --web / daemon mode (default: 8765)")
+    parser.add_argument("--display", default="1", help="Default display for --web: 1, 2, or all (default: 1)")
+    parser.add_argument("--fps", type=int, default=60, help="Default FPS for --web (default: 60)")
     parser.add_argument("--exec", dest="exec_cmd", default=None, help="Execute command(s) once and exit")
+    parser.add_argument("--standalone", action="store_true", help="Skip daemon fast-path for --exec")
     parser.add_argument("--grid", type=int, default=100, help="Major grid spacing in pixels (default: 100)")
     parser.add_argument(
         "--out",
-        default=str(DEFAULT_CAPTURE_PATH),
-        help=f"Output path for captured grid PNG (default: {DEFAULT_CAPTURE_PATH})",
+        default=None,
+        help="Output path for captured grid image (default: captures/grid_view.png)",
     )
     args = parser.parse_args(argv)
 
+    # Fast-path: send --exec to already-running local server before importing PIL/tkinter/mss
+    if args.exec_cmd is not None and not args.standalone:
+        lower_cmd = args.exec_cmd.strip().lower()
+        if "snap" not in lower_cmd and "grid" not in lower_cmd:
+            rc = _try_daemon_exec(args.exec_cmd, port=args.port)
+            if rc is not None:
+                return rc
+
+    if args.web:
+        from web_viewer import serve
+
+        serve(
+            host="127.0.0.1",
+            port=args.port,
+            default_grid=max(0, min(1000, int(args.grid))),
+            default_display=args.display,
+            default_fps=args.fps,
+        )
+        return 0
+
+    import tkinter as tk
+    from tkinter import ttk
+    from PIL import Image, ImageTk
+    from command_parser import execute_line
+    from grid_capture import DEFAULT_CAPTURE_PATH, capture_grid_image
+    from input_controller import InputController, get_displays
+
     grid_step = max(25, min(1000, int(args.grid)))
-    save_path = Path(args.out)
+    save_path = Path(args.out) if args.out else DEFAULT_CAPTURE_PATH
 
     controller = InputController()
     displays_info = get_displays()
@@ -320,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
     def cli_snap(new_step: int | None = None) -> str:
         if new_step is not None:
             state["grid_step"] = max(25, min(1000, int(new_step)))
-        state["displays_info"] = get_displays()
+        state["displays_info"] = get_displays(force_refresh=True)
         _img, out = capture_grid_image(
             state["displays_info"],
             grid_step=state["grid_step"],
@@ -328,13 +387,6 @@ def main(argv: list[str] | None = None) -> int:
             cursor_pos=controller.get_cursor_pos(),
         )
         return f"Saved grid image -> {out} (grid={state['grid_step']}px)"
-
-    # Localhost live web feed mode
-    if args.web:
-        from web_viewer import serve
-
-        serve(host="127.0.0.1", port=args.port, default_grid=grid_step)
-        return 0
 
     # One-shot --exec mode
     if args.exec_cmd is not None:

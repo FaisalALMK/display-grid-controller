@@ -20,6 +20,7 @@ HELP_TEXT = """Commands (chain multiple on one line separated by spaces):
   scroll <n>        Scroll wheel (+ up, - down; e.g. scroll -3)
   drag <X1:Y1> <X2:Y2>  Drag left mouse button from X1:Y1 to X2:Y2
   wait <ms>         Pause for milliseconds (e.g. wait 300)
+  waitcolor <X:Y> <R,G,B> [timeout_ms]  Wait until pixel matches RGB (~200 Hz)
   snap              Recapture desktop grid image and refresh preview
   grid <step>       Change grid spacing in pixels (25..1000) and recapture
   displays          Show connected displays layout and cursor position
@@ -182,6 +183,29 @@ def execute_line(
                 time.sleep(ms / 1000.0)
                 res.logs.append(f"Waited {ms}ms")
                 i += 2
+                continue
+
+            if upper == "WAITCOLOR":
+                if i + 2 >= len(tokens):
+                    raise ValueError("waitcolor requires X:Y and R,G,B (e.g. waitcolor 500:500 255,0,0 3000)")
+                x, y = _resolve_coord(tokens[i + 1], displays_info)
+                rgb_parts = [int(p.strip()) for p in tokens[i + 2].split(",")]
+                if len(rgb_parts) != 3:
+                    raise ValueError("RGB must be three comma-separated ints (e.g. 255,0,0)")
+                timeout_ms = 5000
+                step_inc = 3
+                if i + 3 < len(tokens) and tokens[i + 3].isdigit():
+                    timeout_ms = int(tokens[i + 3])
+                    step_inc = 4
+                from reactive_engine import wait_pixel_color
+
+                matched = wait_pixel_color(
+                    x, y, (rgb_parts[0], rgb_parts[1], rgb_parts[2]), timeout_s=timeout_ms / 1000.0
+                )
+                res.logs.append(
+                    f"waitcolor {x}:{y} {rgb_parts[0]},{rgb_parts[1]},{rgb_parts[2]} -> {'MATCH' if matched else 'TIMEOUT'}"
+                )
+                i += step_inc
                 continue
 
             if upper == "SCROLL":
