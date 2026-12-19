@@ -1,0 +1,6 @@
+captures/
+__pycache__/
+*.pyc
+*.pyo
+*.mp4
+.DS_Store
