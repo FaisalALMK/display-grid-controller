@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 from typing import Any
 
@@ -182,13 +183,17 @@ def _draw_cursor(
     img: Image.Image,
     displays_info: dict[str, Any],
     cursor_pos: tuple[int, int],
+    origin: tuple[int, int] | None = None,
 ) -> None:
-    virt = displays_info["virtual"]
-    vleft, vtop = virt["left"], virt["top"]
-    vwidth, vheight = virt["width"], virt["height"]
-    cx = cursor_pos[0] - vleft
-    cy = cursor_pos[1] - vtop
-    if not (0 <= cx < vwidth and 0 <= cy < vheight):
+    if origin is None:
+        virt = displays_info["virtual"]
+        ox, oy = virt["left"], virt["top"]
+    else:
+        ox, oy = origin
+    img_w, img_h = img.size
+    cx = cursor_pos[0] - ox
+    cy = cursor_pos[1] - oy
+    if not (0 <= cx < img_w and 0 <= cy < img_h):
         return
 
     draw = ImageDraw.Draw(img, "RGBA")
@@ -197,12 +202,94 @@ def _draw_cursor(
     draw.ellipse([cx - 8, cy - 8, cx + 8, cy + 8], outline=cross_color, width=2)
     draw.line([(cx - arm, cy), (cx + arm, cy)], fill=cross_color, width=2)
     draw.line([(cx, cy - arm), (cx, cy + arm)], fill=cross_color, width=2)
-    label_x = cx + 14 if cx + 120 < vwidth else cx - 100
-    label_y = cy + 14 if cy + 32 < vheight else cy - 28
+    label_x = cx + 14 if cx + 120 < img_w else cx - 100
+    label_y = cy + 14 if cy + 32 < img_h else cy - 28
     _draw_pill(
         draw,
         (label_x, label_y),
         f"CURSOR {cursor_pos[0]}:{cursor_pos[1]}",
+        _load_font(10),
+        fg=(255, 220, 220, 255),
+        bg=(150, 20, 20, 220),
+    )
+
+
+def overlay_grid_on_jpeg(
+    jpeg_bytes: bytes,
+    displays_info: dict[str, Any],
+    display: str = "1",
+    grid_step: int = 100,
+    cursor_pos: tuple[int, int] | None = None,
+    quality: int = 82,
+) -> bytes:
+    """Burn a coordinate grid and cursor crosshair onto an encoded JPEG frame for Vision LLMs."""
+    img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+    virt = displays_info["virtual"]
+
+    if str(display).lower() == "all":
+        origin_x, origin_y = virt["left"], virt["top"]
+        crop_box = (0, 0, virt["width"], virt["height"])
+    else:
+        target = next(
+            (d for d in displays_info["displays"] if str(d["index"]) == str(display)),
+            displays_info["displays"][0],
+        )
+        dx0 = target["left"] - virt["left"]
+        dy0 = target["top"] - virt["top"]
+        origin_x, origin_y = target["left"], target["top"]
+        crop_box = (dx0, dy0, dx0 + target["width"], dy0 + target["height"])
+
+    if grid_step > 0:
+        clamped = max(25, min(1000, int(grid_step)))
+        overlay = _build_static_grid_overlay(displays_info, clamped)
+        overlay_crop = overlay.crop(crop_box)
+        if overlay_crop.size != img.size:
+            overlay_crop = overlay_crop.resize(img.size, Image.Resampling.BILINEAR)
+        img.paste(overlay_crop, (0, 0), overlay_crop)
+
+    if cursor_pos is None:
+        cursor_pos = InputController().get_cursor_pos()
+
+    crop_w = crop_box[2] - crop_box[0]
+    crop_h = crop_box[3] - crop_box[1]
+    if (crop_w, crop_h) != img.size and crop_w > 0 and crop_h > 0:
+        sx = img.size[0] / crop_w
+        sy = img.size[1] / crop_h
+        mapped_cursor = (
+            int(round((cursor_pos[0] - origin_x) * sx)),
+            int(round((cursor_pos[1] - origin_y) * sy)),
+        )
+        # Draw directly in image coords when scaled
+        _draw_cursor_scaled(img, mapped_cursor, cursor_pos)
+    else:
+        _draw_cursor(img, displays_info, cursor_pos, origin=(origin_x, origin_y))
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=int(quality), subsampling=2)
+    return buf.getvalue()
+
+
+def _draw_cursor_scaled(
+    img: Image.Image,
+    img_xy: tuple[int, int],
+    real_xy: tuple[int, int],
+) -> None:
+    cx, cy = img_xy
+    img_w, img_h = img.size
+    if not (0 <= cx < img_w and 0 <= cy < img_h):
+        return
+    draw = ImageDraw.Draw(img, "RGBA")
+    cross_color = (255, 60, 60, 240)
+    arm = 18
+    draw.ellipse([cx - 8, cy - 8, cx + 8, cy + 8], outline=cross_color, width=2)
+    draw.line([(cx - arm, cy), (cx + arm, cy)], fill=cross_color, width=2)
+    draw.line([(cx, cy - arm), (cx, cy + arm)], fill=cross_color, width=2)
+    label_x = cx + 14 if cx + 120 < img_w else cx - 100
+    label_y = cy + 14 if cy + 32 < img_h else cy - 28
+    _draw_pill(
+        draw,
+        (label_x, label_y),
+        f"CURSOR {real_xy[0]}:{real_xy[1]}",
         _load_font(10),
         fg=(255, 220, 220, 255),
         bg=(150, 20, 20, 220),

@@ -41,6 +41,12 @@ Open `http://127.0.0.1:8765` in your browser. Choose **D1 / D2 / All**, **Grid (
    ```
 2. Drop any `.gguf` model into `models/` (subfolders supported). For Vision LLMs, place the matching `mmproj*.gguf` in the same folder — it auto-pairs and displays a **`VISION`** badge.
 3. Click **`Local LLM`** in the web feed header to see live **NVIDIA GPU VRAM/util/temp**, rescan `models/`, pick **GPU Layers (`NGL`)** and **Context**, click **`Load to GPU`** / **`Unload GPU`**, and run local **`Ask`**, **`1 Step`**, or **`Start Loop`** desktop agent commands with exact latency readouts.
+4. **Local Agent Features**:
+   - **Editable Instruction Set (`agent_instructions.txt`)**: Expand the **Agent Instructions** card inside the Local LLM drawer to view, edit, save, or reset the few-shot command rules sent to the model.
+   - **`No-Think (Fast)` Mode**: Strips `<think>...</think>` reasoning blocks, extracts the exact `CMD:` line, and passes `chat_template_kwargs: {"enable_thinking": false}` for faster command output on reasoning models (e.g., Qwen3 / DeepSeek).
+   - **Short-Term Step Memory**: Passes the last 6 commands, results, and errors back to the model so it tracks progress and self-corrects (auto-resets on a new goal, or click **`Clear Mem`**).
+   - **Live Desktop Context**: Includes the active foreground window title, cursor `X:Y`, and active display layout in every step prompt (useful for text-only models).
+   - **Vision Grid Overlay**: When a loaded model has `mmproj` vision paired, burns the coordinate grid and cursor crosshair directly onto the JPEG sent to the Vision LLM.
 
 **Recommended for 8 GB VRAM (e.g., RTX 3050):**
 - `Qwen2.5-VL-3B-Instruct Q4_K_M` + `mmproj-F16.gguf` (Vision + Actions)
@@ -81,7 +87,8 @@ Chain multiple commands on one line separated by spaces:
 - `app.py` — Entry point (fast daemon `--exec`, GUI preview, CMD console, `--web`)
 - `fast_capture.py` — Shared DXGI (`ffmpeg ddagrab`) 60 FPS capture hub with `mss` fallback & idle auto-stop
 - `web_viewer.py` — `aiohttp` localhost server with WebSocket `/ws` input, MJPEG stream, client-side Canvas grid, and Local GPU LLM Dashboard (`/llm/*`)
-- `llm_manager.py` — NVIDIA GPU telemetry (`nvidia-smi`), recursive `.gguf` + `mmproj` scanner, `llama-server` GPU loader, and local agent loop
+- `llm_manager.py` — NVIDIA GPU telemetry (`nvidia-smi`), recursive `.gguf` + `mmproj` scanner, `llama-server` GPU loader, editable instructions, `<think>` parser, step memory, and local agent loop
+- `agent_instructions.txt` — Editable few-shot system instructions for the local desktop agent
 - `models/` — Drop-in folder for local `.gguf` models (gitignored; see `models/README.txt`)
 - `input_controller.py` — DPI-aware Win32 display detection (TTL-cached) & sub-5ms `SendInput` layer
 - `reactive_engine.py` — Built-in low-latency color triggers and timed macro runner

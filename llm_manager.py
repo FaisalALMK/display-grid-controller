@@ -19,36 +19,112 @@ import urllib.error
 import urllib.request
 
 from command_parser import execute_line
-from input_controller import get_displays
+from grid_capture import overlay_grid_on_jpeg
+from input_controller import get_active_window_title, get_displays
 
 DEFAULT_MODELS_DIR = Path(__file__).resolve().parent / "models"
 DEFAULT_RUNTIME_DIR = Path(__file__).resolve().parent / "runtime"
+DEFAULT_INSTRUCTIONS_PATH = Path(__file__).resolve().parent / "agent_instructions.txt"
 DEFAULT_LLM_PORT = 8766
 VK_ESCAPE = 0x1B
 
 _QUANT_RE = re.compile(r"\b(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[0-9A-Z_]+|BF16|F16|F32)\b", re.IGNORECASE)
+_THINK_CLOSED_RE = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
+_THINK_UNCLOSED_RE = re.compile(r"<think>(.*)$", re.IGNORECASE | re.DOTALL)
+_CMD_LINE_RE = re.compile(r"^\s*CMD\s*:\s*(.+)$", re.IGNORECASE)
 
 _GPU_CACHE: dict[str, Any] | None = None
 _GPU_CACHE_TS: float = 0.0
 _GPU_CACHE_TTL: float = 1.5
 
-_AGENT_SYSTEM_PROMPT = """You are a fast local Windows desktop agent controlling a display via explicit commands.
-Reply with ONLY ONE command line to execute next (no markdown, no explanation), OR reply with DONE when the goal is complete.
+DEFAULT_AGENT_INSTRUCTIONS = """You are a fast local Windows desktop agent controlling a PC via explicit commands.
+Always reply with EXACTLY ONE line starting with `CMD: ` (or `CMD: DONE` when the goal is complete).
+Do NOT use markdown code fences, do NOT add explanations, and do NOT output multiple lines.
 
 Available commands:
-- X:Y LC          (move to pixel X:Y and left click)
-- X:Y RC          (right click at X:Y)
-- X:Y LC2         (double left click at X:Y)
-- k"text"         (type text into the focused app, supports {ENTER}, {TAB}, {CTRL+C})
-- key ctrl+t      (press a key combo, e.g. key enter, key esc, key ctrl+a)
-- scroll -3       (scroll wheel: + up, - down)
-- drag X1:Y1 X2:Y2
-- aim dx:dy       (relative FPS mouse look)
-- hold w 400      (hold key for ms)
-- wait 300        (wait ms)
-- DONE            (goal achieved)
+- X:Y LC                (move to virtual pixel X:Y and left click)
+- X:Y RC                (right click at X:Y)
+- X:Y LC2               (double left click at X:Y)
+- k"text"               (type text into the focused app; supports {ENTER}, {TAB}, {ESC}, {CTRL+C}, {CTRL+V}, {CTRL+A})
+- key <combo>           (press a key or shortcut, e.g. key win, key enter, key esc, key ctrl+t, key ctrl+l, key alt+tab)
+- scroll <n>            (scroll wheel: positive = up, negative = down, e.g. scroll -5)
+- drag X1:Y1 X2:Y2      (left-drag from X1:Y1 to X2:Y2)
+- aim dx:dy             (relative FPS mouse move)
+- hold <key> <ms>       (hold a key for milliseconds, e.g. hold w 400)
+- wait <ms>             (pause for milliseconds, e.g. wait 350)
+- waitcolor X:Y R,G,B <ms>  (wait up to <ms> for pixel at X:Y to match RGB color)
+- DONE                  (the goal is completely achieved)
 
-Keep responses minimal and exact — one single line only."""
+Rules:
+- You may chain multiple commands on ONE line separated by spaces (e.g. `CMD: key win wait 350 k"notepad{ENTER}"`).
+- When Vision is OFF (text-only model), prefer keyboard shortcuts (`key win`, `key ctrl+t`, `key ctrl+l`, `k"..."`) and check `Active window` + `Recent steps` instead of guessing pixel coordinates.
+- When Vision is ON, read exact `X:Y` coordinates from the grid overlay on the screenshot.
+- Never repeat the exact same failed command without changing your approach.
+
+Examples:
+Goal: Open Notepad
+CMD: key win wait 350 k"notepad{ENTER}"
+
+Goal: Type Hello World in the focused Notepad window
+CMD: k"Hello World{ENTER}"
+
+Goal: Open a new browser tab and search Google for weather
+CMD: key ctrl+t wait 250 k"https://www.google.com/search?q=weather{ENTER}"
+
+Goal: Click the button visible at grid coordinate 960:540
+CMD: 960:540 LC
+
+Goal: Scroll down to read more content
+CMD: scroll -5
+
+Goal: Close the active browser tab
+CMD: key ctrl+w
+
+Goal: Open Notepad (Recent steps show `key win wait 350 k"notepad{ENTER}"` succeeded and Active window is `Untitled - Notepad`)
+CMD: DONE
+"""
+
+
+def extract_command_and_thought(
+    raw_reply: str,
+    reasoning_content: str = "",
+) -> tuple[str, str, str]:
+    """Strip <think> blocks and extract (cmd, clean_reply, thought) from an LLM reply."""
+    thoughts: list[str] = []
+    if reasoning_content and reasoning_content.strip():
+        thoughts.append(reasoning_content.strip())
+
+    def _collect_closed(m: re.Match[str]) -> str:
+        t = m.group(1).strip()
+        if t:
+            thoughts.append(t)
+        return ""
+
+    stripped = _THINK_CLOSED_RE.sub(_collect_closed, raw_reply or "")
+
+    def _collect_unclosed(m: re.Match[str]) -> str:
+        t = m.group(1).strip()
+        if t:
+            thoughts.append(t)
+        return ""
+
+    stripped = _THINK_UNCLOSED_RE.sub(_collect_unclosed, stripped)
+    clean_reply = stripped.strip()
+    thought = "\n".join(thoughts).strip()
+
+    lines = [
+        ln.strip()
+        for ln in clean_reply.splitlines()
+        if ln.strip() and not ln.strip().startswith("```")
+    ]
+    cmd = ""
+    cmd_matches = [m.group(1).strip().strip("`") for ln in lines if (m := _CMD_LINE_RE.match(ln))]
+    if cmd_matches:
+        cmd = cmd_matches[-1]
+    elif lines:
+        cmd = lines[0].strip().strip("`")
+
+    return cmd, clean_reply, thought
 
 
 def _esc_pressed() -> bool:
@@ -236,10 +312,12 @@ class LocalLLMManager:
         models_dir: Path = DEFAULT_MODELS_DIR,
         runtime_dir: Path = DEFAULT_RUNTIME_DIR,
         llm_port: int = DEFAULT_LLM_PORT,
+        instructions_path: Path = DEFAULT_INSTRUCTIONS_PATH,
     ) -> None:
         self.models_dir = Path(models_dir)
         self.runtime_dir = Path(runtime_dir)
         self.llm_port = int(llm_port)
+        self.instructions_path = Path(instructions_path)
         self.models_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.Lock()
@@ -257,6 +335,46 @@ class LocalLLMManager:
         self._agent_running = False
         self._agent_goal = ""
         self._agent_logs: deque[dict[str, Any]] = deque(maxlen=40)
+        self._step_history: deque[dict[str, Any]] = deque(maxlen=6)
+        self._last_goal: str = ""
+
+    def get_instructions(self) -> str:
+        """Load editable agent instructions from disk (creating default if missing/empty)."""
+        try:
+            if self.instructions_path.is_file():
+                text = self.instructions_path.read_text(encoding="utf-8").strip()
+                if text:
+                    return text
+        except Exception:
+            pass
+        try:
+            self.instructions_path.parent.mkdir(parents=True, exist_ok=True)
+            self.instructions_path.write_text(DEFAULT_AGENT_INSTRUCTIONS, encoding="utf-8")
+        except Exception:
+            pass
+        return DEFAULT_AGENT_INSTRUCTIONS.strip()
+
+    def set_instructions(self, text: str) -> str:
+        """Persist updated agent instructions to disk."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            raise ValueError("Instructions text cannot be empty")
+        self.instructions_path.parent.mkdir(parents=True, exist_ok=True)
+        self.instructions_path.write_text(cleaned + "\n", encoding="utf-8")
+        return cleaned
+
+    def reset_instructions(self) -> str:
+        """Reset agent instructions back to the built-in default."""
+        self.instructions_path.parent.mkdir(parents=True, exist_ok=True)
+        self.instructions_path.write_text(DEFAULT_AGENT_INSTRUCTIONS, encoding="utf-8")
+        return DEFAULT_AGENT_INSTRUCTIONS.strip()
+
+    def clear_memory(self) -> dict[str, Any]:
+        """Clear short-term agent step memory."""
+        with self._lock:
+            self._step_history.clear()
+            self._last_goal = ""
+        return {"ok": True, "memory_count": 0}
 
     def _base_url(self) -> str:
         return f"http://127.0.0.1:{self.llm_port}"
@@ -398,6 +516,7 @@ class LocalLLMManager:
             agent_running = self._agent_running
             agent_goal = self._agent_goal
             logs = list(self._agent_logs)
+            memory_count = len(self._step_history)
 
         return {
             "gpu": gpu,
@@ -416,6 +535,8 @@ class LocalLLMManager:
             "agent_running": agent_running,
             "agent_goal": agent_goal,
             "agent_logs": logs,
+            "memory_count": memory_count,
+            "instructions_path": str(self.instructions_path),
         }
 
     def chat(
@@ -425,6 +546,7 @@ class LocalLLMManager:
         system_prompt: str | None = None,
         max_tokens: int = 256,
         temperature: float = 0.2,
+        no_think: bool = True,
     ) -> dict[str, Any]:
         """Send a local chat/vision request to llama-server and measure exact latency."""
         with self._lock:
@@ -450,13 +572,15 @@ class LocalLLMManager:
         else:
             messages.append({"role": "user", "content": prompt})
 
-        body = json.dumps(
-            {
-                "messages": messages,
-                "max_tokens": max(16, min(2048, int(max_tokens))),
-                "temperature": float(temperature),
-            }
-        ).encode("utf-8")
+        payload_dict: dict[str, Any] = {
+            "messages": messages,
+            "max_tokens": max(16, min(2048, int(max_tokens))),
+            "temperature": float(temperature),
+        }
+        if no_think:
+            payload_dict["chat_template_kwargs"] = {"enable_thinking": False}
+
+        body = json.dumps(payload_dict).encode("utf-8")
 
         req = urllib.request.Request(
             f"{self._base_url()}/v1/chat/completions",
@@ -469,7 +593,11 @@ class LocalLLMManager:
             data = json.loads(resp.read().decode("utf-8"))
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
-        text = data["choices"][0]["message"]["content"].strip()
+        choice_msg = data["choices"][0]["message"]
+        raw_content = (choice_msg.get("content") or "").strip()
+        reasoning_content = (choice_msg.get("reasoning_content") or "").strip()
+        _cmd, clean_reply, thought = extract_command_and_thought(raw_content, reasoning_content)
+
         timings = data.get("timings") or {}
         tps = timings.get("predicted_per_second")
         if tps is None:
@@ -481,10 +609,13 @@ class LocalLLMManager:
             self._last_tps = round(float(tps), 1) if tps is not None else None
 
         return {
-            "reply": text,
+            "reply": clean_reply or thought,
+            "raw_reply": raw_content,
+            "thought": thought,
             "latency_ms": round(latency_ms, 1),
             "tokens_per_sec": round(float(tps), 1) if tps is not None else None,
             "used_vision": bool(image_jpeg is not None and has_vision),
+            "no_think": bool(no_think),
         }
 
     def run_agent_step(
@@ -493,48 +624,132 @@ class LocalLLMManager:
         display: str,
         capture_mgr: Any,
         controller: Any,
+        no_think: bool = True,
+        grid_step: int = 100,
     ) -> dict[str, Any]:
-        """Run one local LLM agent step: capture -> local inference -> execute command."""
-        t0 = time.perf_counter()
-        jpeg, cap_stats = capture_mgr.get_frame_once(display=display, qv=8)
-        capture_ms = (time.perf_counter() - t0) * 1000.0
+        """Run one local LLM agent step: context/capture -> local inference -> execute command."""
+        goal_clean = goal.strip()
+        with self._lock:
+            has_vision = bool(self._loaded_model and self._loaded_model.get("has_vision"))
+            if goal_clean != self._last_goal:
+                self._step_history.clear()
+                self._last_goal = goal_clean
+            history_snapshot = list(self._step_history)
 
         info = get_displays()
-        prompt = (
-            f"Goal: {goal}\n"
-            f"Active display: D{display} | Virtual desktop: {info['virtual']['width']}x{info['virtual']['height']}\n"
-            "Return the single next command line, or DONE."
+        cursor = controller.get_cursor_pos()
+        active_win = get_active_window_title()
+
+        if str(display).lower() == "all":
+            disp_summary = f"All ({info['virtual']['width']}x{info['virtual']['height']})"
+        else:
+            d_obj = next(
+                (d for d in info["displays"] if str(d["index"]) == str(display)),
+                info["displays"][0],
+            )
+            disp_summary = f"D{d_obj['index']} {d_obj['width']}x{d_obj['height']} origin({d_obj['left']},{d_obj['top']})"
+
+        jpeg: bytes | None = None
+        capture_ms = 0.0
+        cap_backend = "text-only"
+        if has_vision:
+            t0 = time.perf_counter()
+            raw_jpeg, cap_stats = capture_mgr.get_frame_once(display=display, qv=8)
+            jpeg = overlay_grid_on_jpeg(
+                raw_jpeg,
+                info,
+                display=display,
+                grid_step=int(grid_step),
+                cursor_pos=cursor,
+            )
+            capture_ms = (time.perf_counter() - t0) * 1000.0
+            cap_backend = cap_stats.get("backend", "?")
+
+        if history_snapshot:
+            hist_lines = []
+            for idx, h in enumerate(history_snapshot, start=1):
+                status = "ERROR" if h.get("had_error") else "OK"
+                detail = h.get("summary") or ""
+                line = f"  {idx}. CMD: {h.get('cmd', '')} -> {status}"
+                if detail:
+                    line += f" ({detail})"
+                hist_lines.append(line)
+            history_block = "\n".join(hist_lines)
+        else:
+            history_block = "  (none yet)"
+
+        vision_line = (
+            f"Vision: ON (grid-overlaid screenshot attached, {grid_step}px spacing)"
+            if has_vision
+            else "Vision: OFF (text-only model — use keyboard shortcuts rather than guessing pixel coordinates)"
         )
+        prompt = (
+            f"Goal: {goal_clean}\n"
+            f"Active window: {active_win or '(none)'}\n"
+            f"Cursor: {cursor[0]}:{cursor[1]}\n"
+            f"Active display: {disp_summary} | Virtual desktop: {info['virtual']['width']}x{info['virtual']['height']}\n"
+            f"{vision_line}\n"
+            f"Recent steps:\n{history_block}\n"
+            "Respond with ONLY one line: CMD: <command> (or CMD: DONE)."
+        )
+
         res = self.chat(
             prompt=prompt,
             image_jpeg=jpeg,
-            system_prompt=_AGENT_SYSTEM_PROMPT,
-            max_tokens=80,
+            system_prompt=self.get_instructions(),
+            max_tokens=120 if no_think else 512,
             temperature=0.1,
+            no_think=no_think,
         )
-        cmd = res["reply"].splitlines()[0].strip().strip("`")
+        cmd, _clean_reply, thought = extract_command_and_thought(
+            res.get("raw_reply", res.get("reply", "")),
+            res.get("thought", ""),
+        )
         done = cmd.upper() == "DONE"
         exec_logs: list[str] = []
         exec_ms = 0.0
         had_error = False
 
-        if not done and cmd:
+        if not cmd and thought:
+            had_error = True
+            exec_logs = ["Model used all tokens inside <think>. Enable 'No-Think (Fast)' or simplify prompt."]
+        elif not done and cmd:
             t_ex = time.perf_counter()
             exec_res = execute_line(cmd, controller, info)
             exec_ms = (time.perf_counter() - t_ex) * 1000.0
             exec_logs = exec_res.logs
             had_error = exec_res.had_error
+            if not had_error:
+                post_win = get_active_window_title()
+                if post_win and post_win != active_win:
+                    active_win = post_win
+
+        summary = "; ".join(exec_logs)[:140] if exec_logs else (f"window={active_win}" if active_win else "")
+        with self._lock:
+            if not done:
+                self._step_history.append(
+                    {
+                        "cmd": cmd or "(empty)",
+                        "had_error": had_error,
+                        "summary": summary,
+                    }
+                )
+            memory_count = len(self._step_history)
 
         entry = {
             "ts": time.strftime("%H:%M:%S"),
             "cmd": cmd,
             "done": done,
+            "thought": thought,
+            "active_window": active_win,
+            "memory_count": memory_count,
             "capture_ms": round(capture_ms, 1),
-            "backend": cap_stats.get("backend", "?"),
+            "backend": cap_backend,
             "llm_ms": res["latency_ms"],
             "tps": res["tokens_per_sec"],
             "exec_ms": round(exec_ms, 1),
             "used_vision": res["used_vision"],
+            "no_think": bool(no_think),
             "logs": exec_logs,
             "had_error": had_error,
         }
@@ -549,15 +764,21 @@ class LocalLLMManager:
         capture_mgr: Any,
         controller: Any,
         max_steps: int = 30,
+        no_think: bool = True,
+        grid_step: int = 100,
     ) -> dict[str, Any]:
+        goal_clean = goal.strip()
         with self._lock:
             if self._state != "ready":
                 raise RuntimeError("Load a local model onto GPU before starting the agent loop")
             if self._agent_running:
                 return self.status()
+            if goal_clean != self._last_goal:
+                self._step_history.clear()
+                self._last_goal = goal_clean
             self._agent_stop.clear()
             self._agent_running = True
-            self._agent_goal = goal
+            self._agent_goal = goal_clean
 
         def _loop() -> None:
             try:
@@ -565,7 +786,14 @@ class LocalLLMManager:
                     if self._agent_stop.is_set() or _esc_pressed():
                         break
                     try:
-                        step = self.run_agent_step(goal, display, capture_mgr, controller)
+                        step = self.run_agent_step(
+                            goal_clean,
+                            display,
+                            capture_mgr,
+                            controller,
+                            no_think=no_think,
+                            grid_step=grid_step,
+                        )
                         if step.get("done"):
                             break
                     except Exception as exc:

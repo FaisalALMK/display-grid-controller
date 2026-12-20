@@ -118,6 +118,12 @@ user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
 user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
 user32.MapVirtualKeyW.restype = wintypes.UINT
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
 
 MONITORENUMPROC = ctypes.WINFUNCTYPE(
     wintypes.BOOL,
@@ -288,6 +294,22 @@ def get_displays(force_refresh: bool = False) -> dict[str, Any]:
     _DISPLAYS_CACHE = result
     _DISPLAYS_CACHE_TIME = now
     return result
+
+
+def get_active_window_title() -> str:
+    """Return the title of the current foreground window (or empty string on failure)."""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        return buf.value.strip()
+    except Exception:
+        return ""
 
 
 def format_displays_table(displays_info: dict[str, Any], cursor: tuple[int, int] | None = None) -> str:

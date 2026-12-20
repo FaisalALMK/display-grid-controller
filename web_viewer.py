@@ -13,6 +13,7 @@ from aiohttp import web
 
 from command_parser import execute_line
 from fast_capture import CaptureManager
+from grid_capture import overlay_grid_on_jpeg
 from input_controller import InputController, get_displays
 from llm_manager import DEFAULT_MODELS_DIR, LocalLLMManager
 import reactive_engine
@@ -360,16 +361,35 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="card">
-      <div class="card-title"><span>Local Agent / Chat</span><label><input id="screenChk" type="checkbox" checked> Screen</label></div>
+      <div class="card-title"><span>Local Agent / Chat</span><span id="memBadge" class="badge">mem 0</span></div>
+      <div class="row">
+        <label><input id="screenChk" type="checkbox" checked> Screen</label>
+        <label><input id="noThinkChk" type="checkbox" checked> No-Think (Fast)</label>
+        <label><input id="useInstChk" type="checkbox"> Use Inst</label>
+      </div>
       <textarea id="llmPrompt" placeholder="Ask local LLM or enter a desktop goal..."></textarea>
       <div class="row">
         <button id="askBtn" class="btn-load" type="button">Ask</button>
         <button id="stepBtn" class="btn-accent" type="button">1 Step</button>
         <button id="loopBtn" class="btn-sec" type="button">Start Loop</button>
         <button id="stopLoopBtn" class="btn-danger" type="button">Stop</button>
+        <button id="clearMemBtn" class="btn-sec" type="button">Clear Mem</button>
       </div>
       <pre id="llmOutput">Drop a .gguf model in models/ and load it onto GPU to run everything locally.</pre>
     </div>
+
+    <details id="instDetails" class="card">
+      <summary class="card-title" style="cursor:pointer;">
+        <span>Agent Instructions</span>
+        <span style="font-size:10px;color:#64748b;text-transform:none;">agent_instructions.txt</span>
+      </summary>
+      <textarea id="instText" style="width:100%;min-height:150px;background:#0b111c;color:#e2e8f0;border:1px solid #334155;border-radius:5px;padding:6px;font-family:Consolas,monospace;font-size:11px;resize:vertical;"></textarea>
+      <div class="row">
+        <button id="saveInstBtn" class="btn-load" type="button">Save</button>
+        <button id="resetInstBtn" class="btn-sec" type="button">Reset Default</button>
+        <span id="instStatus" style="font-size:11px;color:#94a3b8;"></span>
+      </div>
+    </details>
   </aside>
 </div>
 <footer>
@@ -720,11 +740,19 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   const nglInput = document.getElementById("nglInput");
   const ctxSel = document.getElementById("ctxSel");
   const screenChk = document.getElementById("screenChk");
+  const noThinkChk = document.getElementById("noThinkChk");
+  const useInstChk = document.getElementById("useInstChk");
+  const memBadge = document.getElementById("memBadge");
   const llmPrompt = document.getElementById("llmPrompt");
   const askBtn = document.getElementById("askBtn");
   const stepBtn = document.getElementById("stepBtn");
   const loopBtn = document.getElementById("loopBtn");
   const stopLoopBtn = document.getElementById("stopLoopBtn");
+  const clearMemBtn = document.getElementById("clearMemBtn");
+  const instText = document.getElementById("instText");
+  const saveInstBtn = document.getElementById("saveInstBtn");
+  const resetInstBtn = document.getElementById("resetInstBtn");
+  const instStatus = document.getElementById("instStatus");
   const llmOutput = document.getElementById("llmOutput");
 
   llmToggleBtn.addEventListener("click", () => {
@@ -759,6 +787,10 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     // State badge
     llmStateBadge.textContent = st.agent_running ? "agent" : st.state;
     llmToggleBtn.className = st.state === "ready" ? "loaded" : "";
+    if (typeof st.memory_count === "number") {
+      memBadge.textContent = `mem ${st.memory_count}`;
+      clearMemBtn.textContent = `Clear Mem (${st.memory_count})`;
+    }
 
     if (st.loaded_model && (st.state === "loading" || st.state === "ready" || st.state === "error")) {
       loadedBar.style.display = "flex";
@@ -860,6 +892,65 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     renderLLMStatus(await res.json());
     llmOutput.textContent = "Model unloaded from GPU.";
   });
+  async function loadInstructions() {
+    try {
+      const res = await fetch("/llm/instructions");
+      const data = await res.json();
+      if (res.ok && typeof data.text === "string") {
+        instText.value = data.text;
+      }
+    } catch (_) {}
+  }
+
+  saveInstBtn.addEventListener("click", async () => {
+    instStatus.textContent = "Saving...";
+    try {
+      const res = await fetch("/llm/instructions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: instText.value }),
+      });
+      const data = await res.json();
+      if (!res.ok) instStatus.textContent = `ERR: ${data.error || "save failed"}`;
+      else {
+        instText.value = data.text;
+        instStatus.textContent = "Saved";
+      }
+    } catch (err) {
+      instStatus.textContent = `ERR: ${err}`;
+    }
+  });
+
+  resetInstBtn.addEventListener("click", async () => {
+    instStatus.textContent = "Resetting...";
+    try {
+      const res = await fetch("/llm/instructions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reset: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) instStatus.textContent = `ERR: ${data.error || "reset failed"}`;
+      else {
+        instText.value = data.text;
+        instStatus.textContent = "Reset to default";
+      }
+    } catch (err) {
+      instStatus.textContent = `ERR: ${err}`;
+    }
+  });
+
+  clearMemBtn.addEventListener("click", async () => {
+    try {
+      const res = await fetch("/llm/memory/clear", { method: "POST" });
+      if (res.ok) {
+        memBadge.textContent = "mem 0";
+        clearMemBtn.textContent = "Clear Mem (0)";
+        setStatus("Cleared local agent step memory.");
+      }
+    } catch (_) {}
+  });
+
   askBtn.addEventListener("click", async () => {
     const prompt = llmPrompt.value.trim();
     if (!prompt) return;
@@ -868,11 +959,23 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       const res = await fetch("/llm/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt, include_screen: screenChk.checked, display: dispSel.value }),
+        body: JSON.stringify({
+          prompt,
+          include_screen: screenChk.checked,
+          display: dispSel.value,
+          no_think: noThinkChk.checked,
+          use_instructions: useInstChk.checked,
+          grid_step: parseInt(gridSel.value, 10) || 100,
+        }),
       });
       const data = await res.json();
       if (!res.ok) llmOutput.textContent = `ERROR: ${data.error}`;
-      else llmOutput.textContent = `${data.reply}\n\n[${data.latency_ms}ms · ${data.tokens_per_sec || "?"} tok/s${data.used_vision ? " · vision" : ""}]`;
+      else {
+        const thoughtNote = data.thought && data.reply !== data.thought
+          ? `\n\n[thought] ${data.thought.slice(0, 260)}${data.thought.length > 260 ? "..." : ""}`
+          : "";
+        llmOutput.textContent = `${data.reply}${thoughtNote}\n\n[${data.latency_ms}ms · ${data.tokens_per_sec || "?"} tok/s${data.used_vision ? " · vision" : ""}${data.no_think ? " · fast" : ""}]`;
+      }
       refreshLLM();
     } catch (err) { llmOutput.textContent = `ERROR: ${err}`; }
   });
@@ -884,11 +987,21 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       const res = await fetch("/llm/agent/step", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ goal, display: dispSel.value }),
+        body: JSON.stringify({
+          goal,
+          display: dispSel.value,
+          no_think: noThinkChk.checked,
+          grid_step: parseInt(gridSel.value, 10) || 100,
+        }),
       });
       const data = await res.json();
       if (!res.ok) llmOutput.textContent = `ERROR: ${data.error}`;
-      else llmOutput.textContent = `CMD: ${data.cmd}\n[cap ${data.capture_ms}ms · LLM ${data.llm_ms}ms · exec ${data.exec_ms}ms]\n${(data.logs || []).join("\n")}`;
+      else {
+        const winLine = data.active_window ? `\nWin: ${data.active_window}` : "";
+        const thoughtLine = data.thought ? `\n[thought] ${data.thought.slice(0, 200)}${data.thought.length > 200 ? "..." : ""}` : "";
+        const logsLine = (data.logs && data.logs.length) ? `\n${data.logs.join("\n")}` : "";
+        llmOutput.textContent = `CMD: ${data.cmd || "(empty)"}${winLine}\n[cap ${data.capture_ms}ms · LLM ${data.llm_ms}ms · exec ${data.exec_ms}ms · mem ${data.memory_count || 0}]${thoughtLine}${logsLine}`;
+      }
       refreshLLM();
     } catch (err) { llmOutput.textContent = `ERROR: ${err}`; }
   });
@@ -898,7 +1011,13 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     const res = await fetch("/llm/agent/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ goal, display: dispSel.value, max_steps: 30 }),
+      body: JSON.stringify({
+        goal,
+        display: dispSel.value,
+        max_steps: 30,
+        no_think: noThinkChk.checked,
+        grid_step: parseInt(gridSel.value, 10) || 100,
+      }),
     });
     const data = await res.json();
     if (!res.ok) llmOutput.textContent = `ERROR: ${data.error}`;
@@ -920,6 +1039,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     updateStream();
     connectWS();
     refreshLLM();
+    loadInstructions();
     feed.focus();
   });
   setInterval(refreshInfo, 2000);
@@ -1162,17 +1282,59 @@ def create_app(
         st = await loop.run_in_executor(None, llm_mgr.unload_model)
         return web.json_response(st)
 
+    async def handle_llm_instructions_get(_req: web.Request) -> web.Response:
+        loop = asyncio.get_running_loop()
+        text = await loop.run_in_executor(None, llm_mgr.get_instructions)
+        return web.json_response(
+            {"text": text, "path": str(llm_mgr.instructions_path)},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_llm_instructions_post(req: web.Request) -> web.Response:
+        try:
+            payload = await req.json()
+            loop = asyncio.get_running_loop()
+            if bool(payload.get("reset", False)):
+                text = await loop.run_in_executor(None, llm_mgr.reset_instructions)
+            else:
+                text = await loop.run_in_executor(None, llm_mgr.set_instructions, str(payload.get("text", "")))
+            return web.json_response({"ok": True, "text": text})
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def handle_llm_memory_clear(_req: web.Request) -> web.Response:
+        loop = asyncio.get_running_loop()
+        res = await loop.run_in_executor(None, llm_mgr.clear_memory)
+        return web.json_response(res)
+
     async def handle_llm_chat(req: web.Request) -> web.Response:
         try:
             payload = await req.json()
             prompt = str(payload.get("prompt", "")).strip()
             include_screen = bool(payload.get("include_screen", False))
             display = str(payload.get("display", default_display))
+            no_think = bool(payload.get("no_think", True))
+            use_instructions = bool(payload.get("use_instructions", False))
+            grid_step = _parse_int(str(payload.get("grid_step", default_grid)), default_grid, 0, 1000)
             loop = asyncio.get_running_loop()
             jpeg = None
-            if include_screen:
-                jpeg, _ = await loop.run_in_executor(None, capture_mgr.get_frame_once, display, 8)
-            res = await loop.run_in_executor(None, llm_mgr.chat, prompt, jpeg)
+            has_vision = bool(llm_mgr._loaded_model and llm_mgr._loaded_model.get("has_vision"))
+            if include_screen and has_vision:
+                raw_jpeg, _ = await loop.run_in_executor(None, capture_mgr.get_frame_once, display, 8)
+                if grid_step > 0:
+                    info = get_displays()
+                    cursor = controller.get_cursor_pos()
+                    jpeg = await loop.run_in_executor(
+                        None,
+                        lambda: overlay_grid_on_jpeg(raw_jpeg, info, display=display, grid_step=grid_step, cursor_pos=cursor),
+                    )
+                else:
+                    jpeg = raw_jpeg
+            sys_prompt = await loop.run_in_executor(None, llm_mgr.get_instructions) if use_instructions else None
+            res = await loop.run_in_executor(
+                None,
+                lambda: llm_mgr.chat(prompt, jpeg, system_prompt=sys_prompt, no_think=no_think),
+            )
             return web.json_response(res)
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
@@ -1182,8 +1344,13 @@ def create_app(
             payload = await req.json()
             goal = str(payload.get("goal", "")).strip()
             display = str(payload.get("display", default_display))
+            no_think = bool(payload.get("no_think", True))
+            grid_step = _parse_int(str(payload.get("grid_step", default_grid)), default_grid, 0, 1000)
             loop = asyncio.get_running_loop()
-            res = await loop.run_in_executor(None, llm_mgr.run_agent_step, goal, display, capture_mgr, controller)
+            res = await loop.run_in_executor(
+                None,
+                lambda: llm_mgr.run_agent_step(goal, display, capture_mgr, controller, no_think=no_think, grid_step=grid_step),
+            )
             return web.json_response(res)
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
@@ -1194,13 +1361,21 @@ def create_app(
             goal = str(payload.get("goal", "")).strip()
             display = str(payload.get("display", default_display))
             max_steps = int(payload.get("max_steps", 30))
-            st = llm_mgr.start_agent_loop(goal, display, capture_mgr, controller, max_steps=max_steps)
+            no_think = bool(payload.get("no_think", True))
+            grid_step = _parse_int(str(payload.get("grid_step", default_grid)), default_grid, 0, 1000)
+            loop = asyncio.get_running_loop()
+            st = await loop.run_in_executor(
+                None,
+                lambda: llm_mgr.start_agent_loop(goal, display, capture_mgr, controller, max_steps=max_steps, no_think=no_think, grid_step=grid_step),
+            )
             return web.json_response(st)
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def handle_llm_agent_stop(_req: web.Request) -> web.Response:
-        return web.json_response(llm_mgr.stop_agent_loop())
+        loop = asyncio.get_running_loop()
+        st = await loop.run_in_executor(None, llm_mgr.stop_agent_loop)
+        return web.json_response(st)
 
     async def on_cleanup(_app: web.Application) -> None:
         reactive_engine.stop_all()
@@ -1219,6 +1394,9 @@ def create_app(
     app.router.add_post("/llm/open-folder", handle_llm_open_folder)
     app.router.add_post("/llm/load", handle_llm_load)
     app.router.add_post("/llm/unload", handle_llm_unload)
+    app.router.add_get("/llm/instructions", handle_llm_instructions_get)
+    app.router.add_post("/llm/instructions", handle_llm_instructions_post)
+    app.router.add_post("/llm/memory/clear", handle_llm_memory_clear)
     app.router.add_post("/llm/chat", handle_llm_chat)
     app.router.add_post("/llm/agent/step", handle_llm_agent_step)
     app.router.add_post("/llm/agent/start", handle_llm_agent_start)
