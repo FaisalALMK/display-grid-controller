@@ -17,7 +17,7 @@ from input_controller import InputController, get_displays
 from llm_manager import DEFAULT_MODELS_DIR, LocalLLMManager
 import reactive_engine
 
-_INDEX_HTML = """<!DOCTYPE html>
+_INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
