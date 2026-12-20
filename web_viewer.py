@@ -1127,10 +1127,14 @@ def create_app(
         )
 
     async def handle_llm_status(_req: web.Request) -> web.Response:
-        return web.json_response(llm_mgr.status(), headers={"Cache-Control": "no-store"})
+        loop = asyncio.get_running_loop()
+        st = await loop.run_in_executor(None, llm_mgr.status)
+        return web.json_response(st, headers={"Cache-Control": "no-store"})
 
     async def handle_llm_rescan(_req: web.Request) -> web.Response:
-        return web.json_response(llm_mgr.status(force_gpu=True), headers={"Cache-Control": "no-store"})
+        loop = asyncio.get_running_loop()
+        st = await loop.run_in_executor(None, llm_mgr.status, True)
+        return web.json_response(st, headers={"Cache-Control": "no-store"})
 
     async def handle_llm_open_folder(_req: web.Request) -> web.Response:
         llm_mgr.models_dir.mkdir(parents=True, exist_ok=True)
@@ -1147,13 +1151,16 @@ def create_app(
             rel_path = str(payload.get("model", "")).strip()
             gpu_layers = int(payload.get("gpu_layers", 99))
             ctx_size = int(payload.get("ctx_size", 4096))
-            st = llm_mgr.load_model(rel_path, gpu_layers=gpu_layers, ctx_size=ctx_size)
+            loop = asyncio.get_running_loop()
+            st = await loop.run_in_executor(None, llm_mgr.load_model, rel_path, gpu_layers, ctx_size)
             return web.json_response(st)
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def handle_llm_unload(_req: web.Request) -> web.Response:
-        return web.json_response(llm_mgr.unload_model())
+        loop = asyncio.get_running_loop()
+        st = await loop.run_in_executor(None, llm_mgr.unload_model)
+        return web.json_response(st)
 
     async def handle_llm_chat(req: web.Request) -> web.Response:
         try:
