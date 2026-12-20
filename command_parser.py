@@ -19,6 +19,8 @@ HELP_TEXT = """Commands (chain multiple on one line separated by spaces):
   key <combo>       Press key combination (e.g. key ctrl+shift+s, key alt+tab)
   scroll <n>        Scroll wheel (+ up, - down; e.g. scroll -3)
   drag <X1:Y1> <X2:Y2>  Drag left mouse button from X1:Y1 to X2:Y2
+  aim <dx>:<dy>     Relative raw mouse look (for 3D FPS games, e.g. aim 180:0)
+  hold <key> <ms>   Hold a key down for ms (e.g. hold s 500)
   wait <ms>         Pause for milliseconds (e.g. wait 300)
   waitcolor <X:Y> <R,G,B> [timeout_ms]  Wait until pixel matches RGB (~200 Hz)
   snap              Recapture desktop grid image and refresh preview
@@ -233,6 +235,25 @@ def execute_line(
                 x2, y2 = _resolve_coord(tokens[i + 2], displays_info)
                 controller.drag(x1, y1, x2, y2)
                 res.logs.append(f"Dragged {x1}:{y1} -> {x2}:{y2}")
+                i += 3
+                continue
+
+            if upper == "AIM":
+                if i + 1 >= len(tokens):
+                    raise ValueError("aim requires dx:dy (e.g. aim 180:0)")
+                dx, dy = _resolve_coord(tokens[i + 1], displays_info)
+                controller.move_rel(dx, dy, steps=6, step_ms=6)
+                res.logs.append(f"Aimed relative {dx}:{dy}")
+                i += 2
+                continue
+
+            if upper == "HOLD":
+                if i + 2 >= len(tokens):
+                    raise ValueError("hold requires key and ms (e.g. hold s 500)")
+                key_name = tokens[i + 1]
+                hold_ms = max(0, int(tokens[i + 2]))
+                controller.hold_key(key_name, hold_ms=hold_ms)
+                res.logs.append(f"Held {key_name} for {hold_ms}ms")
                 i += 3
                 continue
 

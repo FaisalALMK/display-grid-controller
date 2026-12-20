@@ -24,6 +24,7 @@ MONITORINFOF_PRIMARY = 0x00000001
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 
+MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
@@ -115,6 +116,8 @@ user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 user32.SetCursorPos.restype = wintypes.BOOL
 user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
+user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+user32.MapVirtualKeyW.restype = wintypes.UINT
 
 MONITORENUMPROC = ctypes.WINFUNCTYPE(
     wintypes.BOOL,
@@ -334,9 +337,10 @@ def _make_vk_input(vk: int, key_up: bool = False) -> INPUT:
     flags = KEYEVENTF_KEYUP if key_up else 0
     if vk in EXTENDED_VKS:
         flags |= KEYEVENTF_EXTENDEDKEY
+    scan = user32.MapVirtualKeyW(vk, 0)
     inp = INPUT()
     inp.type = INPUT_KEYBOARD
-    inp.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
+    inp.union.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
     return inp
 
 
@@ -392,6 +396,40 @@ class InputController:
 
     def move(self, x: int, y: int) -> None:
         user32.SetCursorPos(int(x), int(y))
+
+    def move_rel(self, dx: int, dy: int, steps: int = 1, step_ms: int = 4) -> None:
+        """Send relative raw mouse motion (for 3D FPS camera look)."""
+        n = max(1, int(steps))
+        rem_x, rem_y = int(dx), int(dy)
+        for i in range(1, n + 1):
+            step_x = round(rem_x / (n - i + 1))
+            step_y = round(rem_y / (n - i + 1))
+            rem_x -= step_x
+            rem_y -= step_y
+            inp = INPUT()
+            inp.type = INPUT_MOUSE
+            inp.union.mi = MOUSEINPUT(
+                dx=step_x,
+                dy=step_y,
+                mouseData=0,
+                dwFlags=MOUSEEVENTF_MOVE,
+                time=0,
+                dwExtraInfo=0,
+            )
+            _send_inputs([inp])
+            if i < n and step_ms > 0:
+                time.sleep(step_ms / 1000.0)
+
+    def hold_key(self, key: str, hold_ms: int = 300) -> None:
+        """Hold a key down for hold_ms (for FPS movement like W/A/S/D)."""
+        vk = _resolve_vk(key)
+        if vk is None:
+            raise ValueError(f"Unknown key: {key!r}")
+        _send_inputs([_make_vk_input(vk, key_up=False)])
+        try:
+            time.sleep(max(0, int(hold_ms)) / 1000.0)
+        finally:
+            _send_inputs([_make_vk_input(vk, key_up=True)])
 
     def mouse_down(self, button: str = "left", x: int | None = None, y: int | None = None) -> None:
         btn = button.lower()

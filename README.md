@@ -28,11 +28,24 @@ Bound strictly to `127.0.0.1` with no background listeners — it acts only on e
 
 ## Quick Start
 
-### Live Browser Feed (60 FPS DXGI + WebSocket)
+### Live Browser Feed (60 FPS DXGI + WebSocket + Local GPU LLM Dashboard)
 ```powershell
 py app.py --web --port 8765 --display 1 --fps 60 --grid 100
 ```
 Open `http://127.0.0.1:8765` in your browser. Choose **D1 / D2 / All**, **Grid (Off / 50 / 100 / 200)**, **FPS (30 / 60)**, and **Quality (Fast / Balanced / Sharp)**. When **Control: ON** is active, mouse clicks, drags, wheel scroll, and real keystrokes forward directly over WebSocket via Win32 `SendInput`. Live backend, FPS, and WebSocket RTT telemetry appear in the header.
+
+### Drop-In Local GPU LLM Dashboard
+1. Install the `llama.cpp` GPU runtime (or drop `llama-server.exe` + CUDA DLLs into `runtime/`):
+   ```powershell
+   winget install ggml.llamacpp
+   ```
+2. Drop any `.gguf` model into `models/` (subfolders supported). For Vision LLMs, place the matching `mmproj*.gguf` in the same folder — it auto-pairs and displays a **`VISION`** badge.
+3. Click **`Local LLM`** in the web feed header to see live **NVIDIA GPU VRAM/util/temp**, rescan `models/`, pick **GPU Layers (`NGL`)** and **Context**, click **`Load to GPU`** / **`Unload GPU`**, and run local **`Ask`**, **`1 Step`**, or **`Start Loop`** desktop agent commands with exact latency readouts.
+
+**Recommended for 8 GB VRAM (e.g., RTX 3050):**
+- `Qwen2.5-VL-3B-Instruct Q4_K_M` + `mmproj-F16.gguf` (Vision + Actions)
+- `Gemma-3-4B-IT Q4_K_M` + `mmproj-F16.gguf` (Vision + Chat)
+- `Qwen3-4B Q4_K_M` (Fast text/commands)
 
 ### Desktop Preview + CMD Console
 ```powershell
@@ -67,7 +80,9 @@ Chain multiple commands on one line separated by spaces:
 
 - `app.py` — Entry point (fast daemon `--exec`, GUI preview, CMD console, `--web`)
 - `fast_capture.py` — Shared DXGI (`ffmpeg ddagrab`) 60 FPS capture hub with `mss` fallback & idle auto-stop
-- `web_viewer.py` — `aiohttp` localhost server with WebSocket `/ws` input, MJPEG stream, and client-side Canvas grid
+- `web_viewer.py` — `aiohttp` localhost server with WebSocket `/ws` input, MJPEG stream, client-side Canvas grid, and Local GPU LLM Dashboard (`/llm/*`)
+- `llm_manager.py` — NVIDIA GPU telemetry (`nvidia-smi`), recursive `.gguf` + `mmproj` scanner, `llama-server` GPU loader, and local agent loop
+- `models/` — Drop-in folder for local `.gguf` models (gitignored; see `models/README.txt`)
 - `input_controller.py` — DPI-aware Win32 display detection (TTL-cached) & sub-5ms `SendInput` layer
 - `reactive_engine.py` — Built-in low-latency color triggers and timed macro runner
 - `grid_capture.py` — Cached-overlay screenshot renderer (fast `.jpg` or lossless `.png`)

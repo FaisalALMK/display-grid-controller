@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import time
 from typing import Any
 
@@ -13,6 +14,7 @@ from aiohttp import web
 from command_parser import execute_line
 from fast_capture import CaptureManager
 from input_controller import InputController, get_displays
+from llm_manager import DEFAULT_MODELS_DIR, LocalLLMManager
 import reactive_engine
 
 _INDEX_HTML = """<!DOCTYPE html>
@@ -73,6 +75,8 @@ _INDEX_HTML = """<!DOCTYPE html>
   }
   #ctrlBtn.on { background: #16a34a; border-color: #16a34a; color: #fff; }
   #ctrlBtn.off { background: #475569; border-color: #475569; color: #e2e8f0; }
+  #llmToggleBtn { background: #1e293b; border-color: #475569; color: #e2e8f0; }
+  #llmToggleBtn.loaded { background: #7c3aed; border-color: #8b5cf6; color: #fff; }
   #telemetry {
     font-family: Consolas, monospace;
     font-size: 11px;
@@ -88,8 +92,14 @@ _INDEX_HTML = """<!DOCTYPE html>
     font-size: 12px;
     font-weight: 700;
     color: #38bdf8;
-    min-width: 120px;
+    min-width: 90px;
     text-align: right;
+  }
+  .workspace {
+    flex: 1;
+    display: flex;
+    overflow: hidden;
+    min-height: 0;
   }
   main {
     flex: 1;
@@ -100,6 +110,140 @@ _INDEX_HTML = """<!DOCTYPE html>
     padding: 6px;
     background: #070a10;
     position: relative;
+    min-width: 0;
+  }
+  aside#llmDrawer {
+    width: 360px;
+    background: #101722;
+    border-left: 1px solid #1f2a3c;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    padding: 12px;
+    gap: 10px;
+    user-select: text;
+  }
+  aside#llmDrawer.hidden { display: none; }
+  .card {
+    background: #151e2c;
+    border: 1px solid #243044;
+    border-radius: 8px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .card-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: #94a3b8;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .vram-bar {
+    height: 8px;
+    background: #0b111c;
+    border-radius: 99px;
+    overflow: hidden;
+    border: 1px solid #243044;
+  }
+  .vram-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #10b981, #38bdf8);
+    transition: width 0.25s ease;
+  }
+  .gpu-meta {
+    display: flex;
+    justify-content: space-between;
+    font-family: Consolas, monospace;
+    font-size: 11px;
+    color: #cbd5e1;
+  }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .row > button, .row > input { font-size: 11px; }
+  .btn-sec { background: #1e293b; border-color: #334155; color: #e2e8f0; }
+  .btn-sec:hover { background: #334155; }
+  .btn-load { background: #2563eb; border-color: #3b82f6; color: #fff; }
+  .btn-load:hover { background: #1d4ed8; }
+  .btn-danger { background: #dc2626; border-color: #ef4444; color: #fff; }
+  .btn-danger:hover { background: #b91c1c; }
+  .btn-accent { background: #059669; border-color: #10b981; color: #fff; }
+  .banner {
+    font-size: 11px;
+    padding: 7px 9px;
+    border-radius: 6px;
+    background: #271b0c;
+    border: 1px solid #784b10;
+    color: #fcd34d;
+    line-height: 1.4;
+  }
+  .banner.ok {
+    background: #0c221b;
+    border-color: #14533c;
+    color: #6ee7b7;
+  }
+  .banner code {
+    background: rgba(0,0,0,0.35);
+    padding: 1px 4px;
+    border-radius: 3px;
+    font-family: Consolas, monospace;
+  }
+  .model-item {
+    background: #0f1622;
+    border: 1px solid #263247;
+    border-radius: 6px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .model-item.active { border-color: #8b5cf6; background: #17152e; }
+  .model-name { font-size: 12px; font-weight: 600; color: #f1f5f9; word-break: break-all; }
+  .badges { display: flex; gap: 4px; flex-wrap: wrap; }
+  .badge {
+    font-family: Consolas, monospace;
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: #1e293b;
+    color: #cbd5e1;
+  }
+  .badge.vis { background: #4c1d95; color: #ddd6fe; }
+  .badge.fit { background: #064e3b; color: #6ee7b7; }
+  .badge.tight { background: #7f1d1d; color: #fca5a5; }
+  .empty-models {
+    font-size: 11px;
+    color: #94a3b8;
+    line-height: 1.5;
+  }
+  textarea#llmPrompt {
+    width: 100%;
+    min-height: 54px;
+    background: #0b111c;
+    color: #f1f5f9;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 6px;
+    font-family: inherit;
+    font-size: 12px;
+    resize: vertical;
+  }
+  #llmOutput {
+    font-family: Consolas, monospace;
+    font-size: 11px;
+    background: #090e17;
+    border: 1px solid #1e293b;
+    border-radius: 5px;
+    padding: 7px;
+    color: #cbd5e1;
+    white-space: pre-wrap;
+    max-height: 140px;
+    overflow-y: auto;
+    margin: 0;
   }
   #stage {
     position: relative;
@@ -175,13 +319,59 @@ _INDEX_HTML = """<!DOCTYPE html>
   </label>
   <span id="telemetry">Connecting...</span>
   <span id="coordReadout">Hover X:Y</span>
+  <button id="llmToggleBtn" type="button">Local LLM</button>
 </header>
-<main>
-  <div id="stage">
-    <img id="feed" tabindex="0" draggable="false" alt="Live desktop feed">
-    <canvas id="gridCanvas"></canvas>
-  </div>
-</main>
+<div class="workspace">
+  <main>
+    <div id="stage">
+      <img id="feed" tabindex="0" draggable="false" alt="Live desktop feed">
+      <canvas id="gridCanvas"></canvas>
+    </div>
+  </main>
+  <aside id="llmDrawer">
+    <div class="card">
+      <div class="card-title"><span>GPU Telemetry</span><span id="gpuTemp">--°C</span></div>
+      <div id="gpuName" style="font-size:12px;font-weight:600;color:#f1f5f9;">Detecting GPU...</div>
+      <div class="vram-bar"><div id="vramFill" class="vram-fill"></div></div>
+      <div class="gpu-meta">
+        <span id="vramText">-- / -- MiB</span>
+        <span id="gpuUtil">Util --%</span>
+      </div>
+    </div>
+
+    <div id="runtimeBanner" class="banner">Checking llama-server runtime...</div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Models Folder (models/)</span>
+        <span id="llmStateBadge" class="badge">idle</span>
+      </div>
+      <div class="row">
+        <button id="openModelsBtn" class="btn-sec" type="button">Open Folder</button>
+        <button id="rescanBtn" class="btn-sec" type="button">Rescan</button>
+        <label style="margin-left:auto;">NGL <input id="nglInput" type="number" value="99" min="0" max="999" style="width:48px;background:#0b111c;color:#f1f5f9;border:1px solid #334155;border-radius:4px;padding:2px 4px;"></label>
+        <label>Ctx <select id="ctxSel"><option value="2048">2K</option><option value="4096" selected>4K</option><option value="8192">8K</option></select></label>
+      </div>
+      <div id="modelsList" class="empty-models">Scanning models/...</div>
+      <div id="loadedBar" class="row" style="display:none;justify-content:space-between;">
+        <span id="loadedStats" style="font-family:Consolas,monospace;font-size:10px;color:#a78bfa;"></span>
+        <button id="unloadBtn" class="btn-danger" type="button">Unload GPU</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Local Agent / Chat</span><label><input id="screenChk" type="checkbox" checked> Screen</label></div>
+      <textarea id="llmPrompt" placeholder="Ask local LLM or enter a desktop goal..."></textarea>
+      <div class="row">
+        <button id="askBtn" class="btn-load" type="button">Ask</button>
+        <button id="stepBtn" class="btn-accent" type="button">1 Step</button>
+        <button id="loopBtn" class="btn-sec" type="button">Start Loop</button>
+        <button id="stopLoopBtn" class="btn-danger" type="button">Stop</button>
+      </div>
+      <pre id="llmOutput">Drop a .gguf model in models/ and load it onto GPU to run everything locally.</pre>
+    </div>
+  </aside>
+</div>
 <footer>
   <span id="statusText">Direct WebSocket input ready.</span>
   <span class="hint">Client-side Canvas grid (0ms server cost) · WS direct input · DXGI 60 FPS</span>
@@ -491,10 +681,13 @@ _INDEX_HTML = """<!DOCTYPE html>
     setStatus(`Wheel: ${delta > 0 ? "up" : "down"} @ ${c.x}:${c.y}`);
   }, { passive: false });
 
+  const isTypingInUI = (target) => {
+    const tag = (target && target.tagName) ? target.tagName.toUpperCase() : "";
+    return tag === "SELECT" || tag === "INPUT" || tag === "BUTTON" || tag === "TEXTAREA";
+  };
+
   window.addEventListener("keydown", (e) => {
-    if (!controlOn) return;
-    const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : "";
-    if (tag === "SELECT" || tag === "INPUT" || tag === "BUTTON") return;
+    if (!controlOn || isTypingInUI(e.target)) return;
     e.preventDefault();
     if (e.repeat) return;
     sendInput({ type: "keydown", key: e.key, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey });
@@ -502,12 +695,218 @@ _INDEX_HTML = """<!DOCTYPE html>
   });
 
   window.addEventListener("keyup", (e) => {
-    if (!controlOn) return;
-    const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : "";
-    if (tag === "SELECT" || tag === "INPUT" || tag === "BUTTON") return;
+    if (!controlOn || isTypingInUI(e.target)) return;
     e.preventDefault();
     sendInput({ type: "keyup", key: e.key, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey });
     setStatus(`Key: ${e.key} (up)`);
+  });
+
+  // --- Local GPU LLM Dashboard ---
+  const llmToggleBtn = document.getElementById("llmToggleBtn");
+  const llmDrawer = document.getElementById("llmDrawer");
+  const gpuName = document.getElementById("gpuName");
+  const gpuTemp = document.getElementById("gpuTemp");
+  const vramFill = document.getElementById("vramFill");
+  const vramText = document.getElementById("vramText");
+  const gpuUtil = document.getElementById("gpuUtil");
+  const runtimeBanner = document.getElementById("runtimeBanner");
+  const llmStateBadge = document.getElementById("llmStateBadge");
+  const modelsList = document.getElementById("modelsList");
+  const loadedBar = document.getElementById("loadedBar");
+  const loadedStats = document.getElementById("loadedStats");
+  const openModelsBtn = document.getElementById("openModelsBtn");
+  const rescanBtn = document.getElementById("rescanBtn");
+  const unloadBtn = document.getElementById("unloadBtn");
+  const nglInput = document.getElementById("nglInput");
+  const ctxSel = document.getElementById("ctxSel");
+  const screenChk = document.getElementById("screenChk");
+  const llmPrompt = document.getElementById("llmPrompt");
+  const askBtn = document.getElementById("askBtn");
+  const stepBtn = document.getElementById("stepBtn");
+  const loopBtn = document.getElementById("loopBtn");
+  const stopLoopBtn = document.getElementById("stopLoopBtn");
+  const llmOutput = document.getElementById("llmOutput");
+
+  llmToggleBtn.addEventListener("click", () => {
+    llmDrawer.classList.toggle("hidden");
+    setTimeout(drawGrid, 20);
+  });
+
+  function renderLLMStatus(st) {
+    // GPU
+    const g = st.gpu || {};
+    if (g.available) {
+      gpuName.textContent = g.name;
+      gpuTemp.textContent = `${g.temp_c}°C`;
+      const pct = g.total_mb > 0 ? Math.min(100, Math.round((g.used_mb / g.total_mb) * 100)) : 0;
+      vramFill.style.width = `${pct}%`;
+      vramText.textContent = `${g.used_mb} / ${g.total_mb} MiB (free ${g.free_mb})`;
+      gpuUtil.textContent = `Util ${g.util_pct}%`;
+    } else {
+      gpuName.textContent = "NVIDIA GPU not detected";
+      vramText.textContent = g.error || "--";
+    }
+
+    // Runtime
+    if (st.runtime_installed) {
+      runtimeBanner.className = "banner ok";
+      runtimeBanner.innerHTML = `Runtime ready: <code>llama-server</code>`;
+    } else {
+      runtimeBanner.className = "banner";
+      runtimeBanner.innerHTML = `Install GPU runtime: <code>winget install ggml.llamacpp</code> or drop <code>llama-server.exe</code> into <code>runtime/</code>.`;
+    }
+
+    // State badge
+    llmStateBadge.textContent = st.agent_running ? "agent" : st.state;
+    llmToggleBtn.className = st.state === "ready" ? "loaded" : "";
+
+    if (st.loaded_model && (st.state === "loading" || st.state === "ready" || st.state === "error")) {
+      loadedBar.style.display = "flex";
+      const lat = st.last_latency_ms ? ` · ${st.last_latency_ms}ms` : "";
+      const tps = st.last_tps ? ` · ${st.last_tps} tok/s` : "";
+      loadedStats.textContent = `${st.state}: ${st.loaded_model.name}${lat}${tps}`;
+    } else {
+      loadedBar.style.display = "none";
+    }
+
+    if (st.last_error) {
+      llmOutput.textContent = `ERROR: ${st.last_error}`;
+    }
+
+    // Models list
+    const models = st.models || [];
+    if (models.length === 0) {
+      modelsList.innerHTML = `
+        <div class="empty-models">
+          No <code>.gguf</code> files found yet.<br>
+          Click <b>Open Folder</b> and drop models inside <code>models/</code>.<br><br>
+          <b>Best for 8 GB VRAM (RTX 3050):</b><br>
+          • Qwen2.5-VL-3B-Instruct Q4_K_M + mmproj<br>
+          • Gemma-3-4B-IT Q4_K_M + mmproj<br>
+          • Qwen3-4B Q4_K_M (fast text)
+        </div>`;
+    } else {
+      modelsList.innerHTML = "";
+      models.forEach((m) => {
+        const isActive = st.loaded_model && st.loaded_model.rel_path === m.rel_path && st.state !== "idle";
+        const div = document.createElement("div");
+        div.className = `model-item${isActive ? " active" : ""}`;
+        const fitBadge = m.fits_vram === true
+          ? `<span class="badge fit">~${m.est_vram_mb} MiB · Fits</span>`
+          : (m.fits_vram === false ? `<span class="badge tight">~${m.est_vram_mb} MiB · Tight</span>` : "");
+        const visBadge = m.has_vision ? `<span class="badge vis">VISION</span>` : "";
+        div.innerHTML = `
+          <div class="model-name">${m.name}</div>
+          <div class="badges">
+            <span class="badge">${m.size_gb} GB</span>
+            <span class="badge">${m.quant}</span>
+            ${visBadge}
+            ${fitBadge}
+          </div>
+          <div class="row">
+            <button type="button" class="${isActive ? "btn-sec" : "btn-load"}" data-rel="${m.rel_path}">
+              ${isActive ? (st.state === "loading" ? "Loading..." : "Loaded") : "Load to GPU"}
+            </button>
+          </div>`;
+        div.querySelector("button").addEventListener("click", () => loadModel(m.rel_path));
+        modelsList.appendChild(div);
+      });
+    }
+
+    if (st.agent_logs && st.agent_logs.length > 0 && !st.last_error) {
+      const latest = st.agent_logs.slice(-5).map((e) =>
+        e.error
+          ? `[${e.ts}] ERR: ${e.error}`
+          : `[${e.ts}] ${e.cmd || "DONE"} (${e.llm_ms}ms LLM, ${e.capture_ms}ms cap)`
+      ).join("\n");
+      if (st.agent_running) llmOutput.textContent = latest;
+    }
+  }
+
+  async function refreshLLM() {
+    try {
+      const res = await fetch("/llm/status");
+      renderLLMStatus(await res.json());
+    } catch (_) {}
+  }
+
+  async function loadModel(relPath) {
+    llmOutput.textContent = `Loading ${relPath} onto GPU...`;
+    try {
+      const res = await fetch("/llm/load", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: relPath,
+          gpu_layers: parseInt(nglInput.value, 10) || 99,
+          ctx_size: parseInt(ctxSel.value, 10) || 4096,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) llmOutput.textContent = `ERROR: ${data.error || "Failed to load"}`;
+      else renderLLMStatus(data);
+    } catch (err) {
+      llmOutput.textContent = `ERROR: ${err}`;
+    }
+  }
+
+  openModelsBtn.addEventListener("click", () => fetch("/llm/open-folder", { method: "POST" }));
+  rescanBtn.addEventListener("click", async () => {
+    const res = await fetch("/llm/rescan", { method: "POST" });
+    renderLLMStatus(await res.json());
+  });
+  unloadBtn.addEventListener("click", async () => {
+    const res = await fetch("/llm/unload", { method: "POST" });
+    renderLLMStatus(await res.json());
+    llmOutput.textContent = "Model unloaded from GPU.";
+  });
+  askBtn.addEventListener("click", async () => {
+    const prompt = llmPrompt.value.trim();
+    if (!prompt) return;
+    llmOutput.textContent = "Thinking locally...";
+    try {
+      const res = await fetch("/llm/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt, include_screen: screenChk.checked, display: dispSel.value }),
+      });
+      const data = await res.json();
+      if (!res.ok) llmOutput.textContent = `ERROR: ${data.error}`;
+      else llmOutput.textContent = `${data.reply}\n\n[${data.latency_ms}ms · ${data.tokens_per_sec || "?"} tok/s${data.used_vision ? " · vision" : ""}]`;
+      refreshLLM();
+    } catch (err) { llmOutput.textContent = `ERROR: ${err}`; }
+  });
+  stepBtn.addEventListener("click", async () => {
+    const goal = llmPrompt.value.trim();
+    if (!goal) return;
+    llmOutput.textContent = "Running 1 local agent step...";
+    try {
+      const res = await fetch("/llm/agent/step", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ goal, display: dispSel.value }),
+      });
+      const data = await res.json();
+      if (!res.ok) llmOutput.textContent = `ERROR: ${data.error}`;
+      else llmOutput.textContent = `CMD: ${data.cmd}\n[cap ${data.capture_ms}ms · LLM ${data.llm_ms}ms · exec ${data.exec_ms}ms]\n${(data.logs || []).join("\n")}`;
+      refreshLLM();
+    } catch (err) { llmOutput.textContent = `ERROR: ${err}`; }
+  });
+  loopBtn.addEventListener("click", async () => {
+    const goal = llmPrompt.value.trim();
+    if (!goal) return;
+    const res = await fetch("/llm/agent/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ goal, display: dispSel.value, max_steps: 30 }),
+    });
+    const data = await res.json();
+    if (!res.ok) llmOutput.textContent = `ERROR: ${data.error}`;
+    else renderLLMStatus(data);
+  });
+  stopLoopBtn.addEventListener("click", async () => {
+    const res = await fetch("/llm/agent/stop", { method: "POST" });
+    renderLLMStatus(await res.json());
   });
 
   dispSel.addEventListener("change", updateStream);
@@ -520,9 +919,11 @@ _INDEX_HTML = """<!DOCTYPE html>
   refreshInfo().then(() => {
     updateStream();
     connectWS();
+    refreshLLM();
     feed.focus();
   });
   setInterval(refreshInfo, 2000);
+  setInterval(refreshLLM, 2500);
 </script>
 </body>
 </html>
@@ -604,8 +1005,10 @@ def create_app(
     app = web.Application()
     controller = InputController()
     capture_mgr = CaptureManager(idle_timeout_s=10.0)
+    llm_mgr = LocalLLMManager(models_dir=DEFAULT_MODELS_DIR)
     app["controller"] = controller
     app["capture_mgr"] = capture_mgr
+    app["llm_mgr"] = llm_mgr
 
     index_html = (
         _INDEX_HTML.replace("__DEFAULT_GRID__", str(default_grid))
@@ -723,8 +1126,78 @@ def create_app(
             }
         )
 
+    async def handle_llm_status(_req: web.Request) -> web.Response:
+        return web.json_response(llm_mgr.status(), headers={"Cache-Control": "no-store"})
+
+    async def handle_llm_rescan(_req: web.Request) -> web.Response:
+        return web.json_response(llm_mgr.status(force_gpu=True), headers={"Cache-Control": "no-store"})
+
+    async def handle_llm_open_folder(_req: web.Request) -> web.Response:
+        llm_mgr.models_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(str(llm_mgr.models_dir))
+            return web.json_response({"ok": True, "path": str(llm_mgr.models_dir)})
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def handle_llm_load(req: web.Request) -> web.Response:
+        try:
+            payload = await req.json()
+            rel_path = str(payload.get("model", "")).strip()
+            gpu_layers = int(payload.get("gpu_layers", 99))
+            ctx_size = int(payload.get("ctx_size", 4096))
+            st = llm_mgr.load_model(rel_path, gpu_layers=gpu_layers, ctx_size=ctx_size)
+            return web.json_response(st)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def handle_llm_unload(_req: web.Request) -> web.Response:
+        return web.json_response(llm_mgr.unload_model())
+
+    async def handle_llm_chat(req: web.Request) -> web.Response:
+        try:
+            payload = await req.json()
+            prompt = str(payload.get("prompt", "")).strip()
+            include_screen = bool(payload.get("include_screen", False))
+            display = str(payload.get("display", default_display))
+            loop = asyncio.get_running_loop()
+            jpeg = None
+            if include_screen:
+                jpeg, _ = await loop.run_in_executor(None, capture_mgr.get_frame_once, display, 8)
+            res = await loop.run_in_executor(None, llm_mgr.chat, prompt, jpeg)
+            return web.json_response(res)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def handle_llm_agent_step(req: web.Request) -> web.Response:
+        try:
+            payload = await req.json()
+            goal = str(payload.get("goal", "")).strip()
+            display = str(payload.get("display", default_display))
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(None, llm_mgr.run_agent_step, goal, display, capture_mgr, controller)
+            return web.json_response(res)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def handle_llm_agent_start(req: web.Request) -> web.Response:
+        try:
+            payload = await req.json()
+            goal = str(payload.get("goal", "")).strip()
+            display = str(payload.get("display", default_display))
+            max_steps = int(payload.get("max_steps", 30))
+            st = llm_mgr.start_agent_loop(goal, display, capture_mgr, controller, max_steps=max_steps)
+            return web.json_response(st)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def handle_llm_agent_stop(_req: web.Request) -> web.Response:
+        return web.json_response(llm_mgr.stop_agent_loop())
+
     async def on_cleanup(_app: web.Application) -> None:
         reactive_engine.stop_all()
+        llm_mgr.shutdown()
         capture_mgr.shutdown()
 
     app.router.add_get("/", handle_index)
@@ -734,6 +1207,15 @@ def create_app(
     app.router.add_get("/ws", handle_ws)
     app.router.add_post("/input", handle_input)
     app.router.add_post("/exec", handle_exec)
+    app.router.add_get("/llm/status", handle_llm_status)
+    app.router.add_post("/llm/rescan", handle_llm_rescan)
+    app.router.add_post("/llm/open-folder", handle_llm_open_folder)
+    app.router.add_post("/llm/load", handle_llm_load)
+    app.router.add_post("/llm/unload", handle_llm_unload)
+    app.router.add_post("/llm/chat", handle_llm_chat)
+    app.router.add_post("/llm/agent/step", handle_llm_agent_step)
+    app.router.add_post("/llm/agent/start", handle_llm_agent_start)
+    app.router.add_post("/llm/agent/stop", handle_llm_agent_stop)
     app.on_cleanup.append(on_cleanup)
     return app
 

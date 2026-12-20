@@ -4,3 +4,10 @@ __pycache__/
 *.pyo
 *.mp4
 .DS_Store
+
+# Local LLM weights & runtimes (keep models/README.txt)
+models/*.gguf
+models/**/*.gguf
+models/*.bin
+models/**/*.bin
+runtime/
